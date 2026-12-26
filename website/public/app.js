@@ -51,7 +51,7 @@ async function renderStart() {
       <div class="hero-copy">
         <h1>See how your firm looks in public</h1>
         <p>Enter the firm name, website and LinkedIn page. We check public evidence, compare you with three rivals, and give a free Public Brand Score.</p>
-        <a class="button" href="#start-form">Get Started</a>
+        <a class="button" href="#start-form">Get started</a>
       </div>
       <div class="hero-art" aria-hidden="true"></div>
     </section>
