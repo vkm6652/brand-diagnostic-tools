@@ -1,0 +1,6 @@
+node_modules/
+.env
+website/data/*.db
+website/data/*.db-journal
+website/data/pdfs/*.pdf
+website/data/browser-check/

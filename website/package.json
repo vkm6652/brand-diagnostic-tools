@@ -1,0 +1,19 @@
+{
+  "name": "brand-diagnostic-site",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Public Brand Score tool for Indian B2B family firms, stages 1-5",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test tests/calculator.test.js tests/grader.test.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "cheerio": "^1.0.0",
+    "express": "^4.21.2",
+    "pdfkit": "^0.15.2"
+  }
+}
