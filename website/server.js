@@ -46,7 +46,8 @@ app.get('/api/meta', (_req, res) => {
     })),
     payments: paymentStatus(),
     ai: Boolean(process.env.OPENAI_API_KEY),
-    search: Boolean(process.env.SERPAPI_KEY)
+    search: Boolean(process.env.SERPAPI_KEY),
+    places: Boolean(process.env.GOOGLE_PLACES_KEY)
   });
 });
 
@@ -86,8 +87,8 @@ app.get('/api/assessments/:id/status', (req, res) => {
   });
 });
 
-app.post('/api/assessments/:id/confirm', (req, res) => {
-  const state = manager.confirm(req.params.id, req.body || {});
+app.post('/api/assessments/:id/confirm', async (req, res) => {
+  const state = await manager.confirm(req.params.id, req.body || {});
   if (!state) return sendError(res, 404, 'Assessment not found.');
   res.json(state);
 });
@@ -127,13 +128,21 @@ app.post('/api/assessments/:id/unlock-test', async (req, res) => {
   }
   const payment = createTestUnlock();
   const state = await manager.unlock(req.params.id, payment.paymentRef);
+  if (state && state.blocked) {
+    return sendError(res, 409, `${state.pendingReview} grade${state.pendingReview === 1 ? ' is' : 's are'} waiting for a person to review. The full report can be unlocked once the review is done, so you never pay for grades still in question.`);
+  }
   res.json({ ...state, payment });
 });
 
-app.get('/api/assessments/:id/report.pdf', (req, res) => {
+app.get('/api/assessments/:id/report.pdf', async (req, res) => {
   const state = manager.publicState(req.params.id);
   if (!state) return sendError(res, 404, 'Assessment not found.');
   if (!state.assessment.unlocked) return sendError(res, 403, 'Unlock the report first.');
+  try {
+    await manager.refreshPdf(req.params.id);
+  } catch {
+    // Fall back to the PDF written at unlock, if any.
+  }
   const filePath = path.join(PDF_DIR, `${req.params.id}.pdf`);
   if (!fs.existsSync(filePath)) return sendError(res, 404, 'PDF is not ready.');
   res.download(filePath, `${state.firm.name.replace(/[^\w]+/g, '-')}-public-report.pdf`);
@@ -149,8 +158,8 @@ app.get('/api/review/:id', requireReview, (req, res) => {
   res.json(detail);
 });
 
-app.post('/api/review/:id/grades', requireReview, (req, res) => {
-  const detail = manager.applyReview(req.params.id, req.body.updates || []);
+app.post('/api/review/:id/grades', requireReview, async (req, res) => {
+  const detail = await manager.applyReview(req.params.id, req.body.updates || []);
   if (!detail) return sendError(res, 404, 'Assessment not found.');
   res.json(detail);
 });

@@ -1,5 +1,7 @@
 'use strict';
 
+const YEAR = new Date().getFullYear();
+
 const SAMPLE_LINKEDIN = {
   company: `Narmada Plant Services
 Industrial maintenance for plants.
@@ -67,11 +69,12 @@ const DEMO_PAGES = {
 We provide mechanical maintenance, piping replacement and rotating-equipment overhaul for plant heads and maintenance managers.
 Unlike general contractors, we keep a dedicated shutdown planner on site from scope freeze to start-up.
 Named clients: Saurashtra Organics, Deccan Food Processors, and Narmada Specialty Chem.
-ISO 9001:2015 certificate no. Q-44192, valid to March 2027.
+ISO 9001:2015 certificate no. Q-44192, valid to March ${YEAR + 1}.
 Case study: at Saurashtra Organics we cut shutdown duration from 18 days to 12 days and returned the plant to nameplate rate on day 13.
 What buyers ask: typical shutdown crew size, permit-to-work, mobilisation time of 10 days, and how we hand back the plant.
 Request a shutdown discussion. Call +91 265 000 1100 or use the enquiry form.
-© 2026 Narmada Plant Services. Mobile-friendly site.`
+© ${YEAR} Narmada Plant Services. Mobile-friendly site.`,
+        facts: { viewport: true, logo: true, https: true }
       },
       about: {
         url: 'https://demo.brand-diagnostic.local/narmada-plant-services/about',
@@ -126,23 +129,38 @@ Clients: Godavari Fertilisers and two named sugar mills.
 ISO 45001 certificate shown.
 Case study: Godavari Fertilisers start-up two days early, with a 9% overtime saving.
 FAQ covers crew size, safety induction and payment stages.
-Enquiry form and phone on every page. © 2026 Deccan Turnaround Crew.`
+"They handed the plant back two days early and the crew knew our permit system." — S. Rao, Maintenance Head, Godavari Fertilisers, March ${YEAR}.
+Enquiry form and phone on every page. © ${YEAR} Deccan Turnaround Crew.`,
+        facts: { viewport: true, logo: true, https: true }
       },
       about: {
         url: 'https://demo.brand-diagnostic.local/deccan-turnaround-crew/about',
         title: 'About Deccan Turnaround Crew',
-        text: 'Founded 1999. Milestones in 2007, 2015 and 2021. Delivery proof: 30 shutdown completion notes.'
+        text: 'Founded 1999. Milestones: 2007 first fertiliser turnaround; 2015 second workshop; 2021 ISO 45001. Delivery proof: 30 shutdowns completed, with completion notes from each client.'
       }
     },
-    reputation: [
-      {
-        source: 'https://demo.brand-diagnostic.local/deccan-turnaround-crew',
-        extract: '2026 named testimonial from the maintenance head at Godavari Fertilisers.'
-      }
-    ],
+    reputation: [],
+    external: {
+      checked: true,
+      listings: [
+        {
+          source: 'indiamart.com',
+          title: 'Deccan Turnaround Crew - Plant Shutdown Services, Hyderabad',
+          link: 'https://demo.brand-diagnostic.local/deccan-turnaround-crew/indiamart-sample',
+          snippet: `Sample listing. Rated 4.6 by buyers in ${YEAR}.`,
+          rating: 4.6,
+          reviews: 31
+        }
+      ],
+      news: [],
+      place: null
+    },
     linkedin: {
-      company: 'Deccan Turnaround Crew. Plant shutdowns for fertiliser and chemical plants. Monthly posts.',
-      leadership: 'Director posts weekly on shutdown safety.'
+      company: `Deccan Turnaround Crew
+Overview: Planned mechanical shutdowns for fertiliser and chemical plants in South and West India.
+Website: deccan-turnaround-crew.example. Industry: Industrial machinery services. Company size: 51-200 employees. Headquarters: Hyderabad. Founded: 1999. Specialties: turnarounds, rotating equipment, permit-to-work.
+1,240 followers. Posts: 1w — Crew safety induction before the Godavari turnaround. 3w — How we freeze shutdown scope.`,
+      leadership: 'Managing Director A. Reddy posts weekly notes on shutdown planning and safety. Operations head shares before-and-after photos from each turnaround.'
     },
     nameLogo: { websiteName: 'Deccan Turnaround Crew', logoPresent: true, notes: 'Name consistent.' }
   },
@@ -154,7 +172,8 @@ Enquiry form and phone on every page. © 2026 Deccan Turnaround Crew.`
         title: 'Sahyadri Rotating Works',
         text: `Sahyadri Rotating Works repairs pumps, gearboxes and fans for process plants.
 Clear offer for plant engineers. Named client: a Pune auto-components plant.
-Contact page with phone. Site updated 2025. Basic capability list.`
+Contact page with phone. © ${YEAR - 1} Sahyadri Rotating Works. Basic capability list.`,
+        facts: { viewport: true, https: true }
       },
       about: {
         url: 'https://demo.brand-diagnostic.local/sahyadri-rotating-works/about',

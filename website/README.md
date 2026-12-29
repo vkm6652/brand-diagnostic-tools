@@ -26,10 +26,13 @@ Copy `.env.example` if you want a reminder of the names. The app reads the proce
 | Variable | Role |
 | --- | --- |
 | `PORT` | Listen port. Default 4520. |
-| `OPENAI_API_KEY` | Optional. If set, two AI grading passes run. If they disagree, the grade is marked for human review. |
+| `OPENAI_API_KEY` | Optional. If set, two AI grading passes run, each must quote its evidence; the buyer's ten-second view, the AI-recommendation check and draft propositions also use it. |
 | `OPENAI_BASE_URL` | Optional OpenAI-compatible base URL. |
-| `OPENAI_MODEL` | Optional model name. Default `gpt-4o-mini`. |
-| `SERPAPI_KEY` | Optional. If set, visibility uses buyer searches that describe the service, not the firm name. |
+| `OPENAI_MODEL` | Optional model name for pass 1 and the insights. Default `gpt-4o-mini`. |
+| `OPENAI_MODEL_2` | Optional, recommended. A different model for grading pass 2, so the passes do not share blind spots. |
+| `SERPAPI_KEY` | Optional. Enables buyer-search visibility (10 searches per assessment, checked for the firm and every rival), suggested rivals, and directory and news lookups for reputation. |
+| `GOOGLE_PLACES_KEY` | Optional. Adds the Google Business Profile rating and review count to reputation and name checks. |
+| `RENDER_SCRIPT_SITES` | Optional. Set to `0` to stop rendering script-built sites in a headless browser when Playwright is installed. |
 | `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` | Read if present. Live Razorpay checkout is still stubbed. |
 | `REVIEW_TOKEN` | Optional. If set, `/review` needs this token. |
 
@@ -52,12 +55,24 @@ Public items and weights, total 40: Proof 7, Distinct proposition 6, Website 6, 
 - Grade each item 0 to 3.
 - Item points = weight × grade / 3.
 - **Rounding rule:** item points are rounded half-up to 1 decimal place. Points earned and points assessed are the sums of those figures. Public Brand Score = points earned / points assessed × 100, rounded half-up to the nearest whole number. The docket example earns 20.7 of 40 and scores 52.
-- Absent after looking = 0. A blocked or unreachable source leaves the item out of the calculation.
+- Absent after looking = 0. A blocked or unreadable source (including a site built by scripts that could not be rendered) leaves the item out of the calculation.
 - Below 30 of 40 points assessed: first steps, not a score.
 - The Public Brand Score is labelled as based on 40 public points. It is never blended with a later verified score.
-- First move follows the investment order: foundations (website, name/logo, LinkedIn), then clarity (proposition, proof, reputation, track record), then visibility. Points still to gain are still shown.
-- Distinct proposition grade 3 does not depend on the three rivals. Rivals are used for rank and flags only. An item is flagged when the firm scores 0–1 and a rival scores 2–3.
-- Every grade above 0 keeps a source link, extract and date.
+- **First move (hybrid rule):** the first item with points to gain in the investment order (foundations: website, name/logo, LinkedIn; then clarity: proposition, proof, reputation, track record; then visibility) — unless a rival is clearly ahead (firm 0–1, rival 2–3) on an item with more points to gain, in which case that item comes first. Visibility is never chosen ahead of a weak proposition.
+- **Rank** uses only the items assessed for every firm, so an item checked for one firm but not another (for example LinkedIn) cannot tilt the rank. The basis is shown with the rank.
+- Distinct proposition grade 3 is absolute: a clear customer, a clear offer and a specific claim a buyer can repeat. Rivals are used for rank, flags, the item grid and the shared-claims analysis, not for this grade.
+- Every grade above 0 keeps a source link, the extract that was graded, the date, and a supporting quote.
+
+## Grading
+
+- **Rules grader** (always runs): generic signals for each item, in `src/signals.js` and `src/grader.js`. No sample-firm vocabulary. Dates are judged against the current year.
+- **AI grader** (with `OPENAI_API_KEY`): two passes, ideally on different models. A grade above 0 is accepted only if its quote appears verbatim in the evidence. If the passes disagree, a quote is invalid, or agreed AI grades differ from the rules by 2 or more, the item is **disputed** and needs a person.
+- **Unlock gate:** the paid report cannot be unlocked while any grade (firm or rival) is disputed. The API returns `409` until a reviewer sets the grade at `/review`.
+
+## Report contents
+
+- **Free:** score and coverage, strength, largest gap, first move with its reason, rank with its basis, an item-by-item grid against the three rivals, what a buyer sees on the homepage in ten seconds, and whether an AI assistant names the firm.
+- **Paid** (kept on the server until unlock): each top gap with the firm's own evidence and what the best rival shows; research principles; claims shared with rivals plus draft propositions; buyer-question coverage against rivals; buyer-search positions, directory ratings, news and AI answers; a 90-day plan with owner and a "done when" test for each action; a day-90 re-score.
 
 Worked calculator check: grades proposition 1, reputation 1, visibility 1, LinkedIn 1, proof 2, website 2, track record 2, name/logo 3 earn 20.7 of 40 and a public score of 52.
 

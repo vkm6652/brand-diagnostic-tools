@@ -1,209 +1,250 @@
 'use strict';
 
-const { ITEMS, ITEM_BY_ID } = require('./model');
-
-function textOf(bundle, item) {
-  const row = (bundle.evidence || []).find((entry) => entry.item === item);
-  return (row && row.extract) || bundle.combinedText || '';
-}
+const { ITEMS, ITEM_BY_ID, BUYER_QUESTIONS_FOR_GRADE_3 } = require('./model');
+const { aiEnabled, chatJson, primaryModel, secondModel } = require('./ai');
+const { normaliseName } = require('./search');
+const s = require('./signals');
 
 function evidenceFor(bundle, item) {
   return (bundle.evidence || []).find((entry) => entry.item === item) || null;
 }
 
-function hasAny(text, patterns) {
-  return patterns.some((pattern) => pattern.test(text));
+function result(grade, reason, quote) {
+  return { grade, reason, quote: String(quote || '').slice(0, 300) };
 }
 
-function gradeProof(text) {
-  const t = text.toLowerCase();
-  if (!t.trim()) return { grade: 0, reason: 'Looked for clients, case studies and certificates and found none.' };
-  const results = /case study|cut |reduced |saved |increased |from \d+ days to \d+|start-up|nameplate/.test(t)
-    && /client|case study|saurashtra|godavari|named/.test(t);
-  if (results || (/case study/.test(t) && /\d+%|\d+ days|saving|early/.test(t))) {
-    return { grade: 3, reason: 'A case study with a stated result is visible.' };
+const CUSTOMER_RELATION = s.CUSTOMER_RELATION;
+
+function gradeProof(text, firmName) {
+  if (!String(text).trim() || /found no clients, case studies or certificates/i.test(text)) {
+    return result(0, 'We found no named clients, case studies or certifications on your website.');
   }
-  const named = /named clients?|clients?:|iso \d{4}|certificate no|pvt|ltd/.test(t)
-    || /[A-Z][a-z]+ [A-Z][a-z]+/.test(text) && /client/.test(t);
-  if (/iso \d{4}|certificate/.test(t) || /named clients?/.test(t) || /clients?:/.test(t)) {
-    return { grade: 2, reason: 'Named clients or a certificate are visible.' };
+  const cases = s.caseStudiesWithResults(text);
+  if (cases.length) {
+    return result(3, 'You publish a case study with a measurable result, the strongest form of proof.', cases[0]);
   }
-  if (named && /client/.test(t)) {
-    return { grade: 2, reason: 'Named clients appear in the public text.' };
+  const clients = s.namedClients(text, firmName);
+  const certs = s.certificates(text);
+  if (clients.length || certs.length) {
+    const parts = [];
+    if (clients.length) parts.push(`named clients (${clients.slice(0, 3).join(', ')})`);
+    if (certs.length) parts.push('a named certificate or standard');
+    return result(2, `You show ${parts.join(' and ')}, but no case study with a measurable result.`, certs[0] || s.firstMatch(text, /client|customer|worked with|supplied to/i));
   }
-  if (/logo|trusted by|our clients|certified|quality/.test(t)) {
-    return { grade: 1, reason: 'Only logos or general claims of clients or certification were found.' };
+  const claim = s.firstMatch(text, /trusted by|our (valued |esteemed )?clients|reputed (companies|clients|brands)|leading (companies|brands)|certified|logos?|\bclients?\b|\bcustomers\b/i);
+  if (claim) {
+    return result(1, 'You mention clients or certification in general terms, without names or details a buyer can verify.', claim);
   }
-  return { grade: 0, reason: 'Looked for proof and found no clients, case studies or certificates.' };
+  return result(0, 'We found no named clients, case studies or certifications on your website.');
 }
 
 function gradeProposition(text) {
-  const t = text.toLowerCase();
-  if (t.replace(/\s+/g, ' ').trim().length < 40) {
-    return { grade: 0, reason: 'The public text is too thin to tell what the firm does.' };
+  const meaningful = String(text).replace(/^(Title|Description|Main heading|Homepage opening|About page|LinkedIn description):/gim, '').replace(/\s+/g, ' ').trim();
+  if (meaningful.length < 60) {
+    return result(0, 'There is too little text on your website for a buyer to tell what you do.');
   }
-  const generic = /quality|service|trust|excellence|customer satisfaction/.test(t);
-  const customer = /plant|buyer|maintenance|engineer|hospital|dealer|manufacturer|chemical|process|b2b|head/.test(t);
-  const offer = /we (provide|help|offer|serve)|shutdown|maintenance|repair|consult|supply|overhaul|service for/.test(t);
-  const distinctive = /unlike |only |specialist|dedicated |proprietary|for process plants|annual shutdown|named crew|frozen scope/.test(t);
-  if (customer && offer && distinctive) {
-    return { grade: 3, reason: 'The customer and offer are clear, and the firm makes a distinctive claim a buyer can repeat. This grade does not depend on the chosen rivals.' };
+  const customerQuote = s.firstMatch(text, CUSTOMER_RELATION);
+  const offerQuote = s.firstMatch(text, s.OFFER_PATTERN);
+  const distinctiveQuote = s.firstMatch(text, s.DISTINCTIVE_PATTERN);
+  if (customerQuote && offerQuote && distinctiveQuote) {
+    return result(3, 'Your message is clear about whom you serve and what you offer, with a specific claim buyers can repeat. This grade does not depend on the chosen rivals.', distinctiveQuote);
   }
-  if (customer && offer) {
-    return { grade: 2, reason: 'A clear customer and offer are visible.' };
+  if (customerQuote && offerQuote) {
+    return result(2, 'Your message says whom you serve and what you offer, but nothing specific sets you apart.', customerQuote);
   }
-  if (generic || offer || customer) {
-    return { grade: 1, reason: 'The wording stays generic, such as quality, service or trust, without a clear customer and offer.' };
+  if (offerQuote || s.GENERIC_ONLY_PATTERN.test(text)) {
+    return result(1, 'Your message describes what you do in general terms, but not clearly for whom, and leans on words such as quality, service or trust.', offerQuote || s.firstMatch(text, s.GENERIC_ONLY_PATTERN));
   }
-  return { grade: 0, reason: 'It is unclear what the firm does.' };
+  return result(0, 'A buyer cannot tell from your website what you do.');
 }
 
-function gradeWebsite(text, bundle) {
-  const t = text.toLowerCase();
+function gradeWebsite(bundle) {
+  const facts = bundle.websiteFacts;
   const home = bundle.pages && bundle.pages.home;
-  if (!home && !t.trim()) {
-    return { grade: 0, reason: 'Looked for a working website and found none that could be read.' };
+  if (!facts || !home || String(home.text || '').trim().length < 40) {
+    return result(0, 'We could not find a working website that shows what you do.');
   }
-  const enquiry = /enquiry|inquiry|contact|call \+|phone|form/.test(t) || (home && home.hasForm);
-  const capabilities = /maintenance|service|shutdown|repair|capabilit|we provide|we help|overhaul/.test(t);
-  const mobile = /viewport|mobile-friendly/.test(t) || (home && home.viewport);
-  const year = t.match(/©\s*(20\d{2})/) || t.match(/copyright\s*(20\d{2})/) || t.match(/\b(202[4-6])\b/);
-  const currentYear = year ? Number(year[1]) : null;
-  const current = currentYear ? currentYear >= 2024 : /updated 202[4-6]|2026/.test(t);
-  const answers = /what buyers ask|faq|mobilisation|crew size|how we|payment stages|typical/.test(t);
-
-  if (!capabilities && t.length < 80) {
-    return { grade: 0, reason: 'The website is missing or too broken to show what the firm does.' };
+  const now = s.currentYear();
+  const answeredIds = facts.coverage.filter((row) => row.answered).map((row) => row.id);
+  const capabilities = facts.capabilityPage || answeredIds.includes('offer');
+  const enquiry = facts.routes.length > 0;
+  const outdated = (facts.copyrightYear && facts.copyrightYear < now - 1)
+    || (facts.lastModified && Date.parse(facts.lastModified) < Date.now() - 1000 * 60 * 60 * 24 * 548);
+  const answers = facts.answeredCount >= BUYER_QUESTIONS_FOR_GRADE_3;
+  const missing = [
+    !capabilities && 'a clear list of capabilities or products',
+    !enquiry && 'an enquiry route',
+    !facts.viewport && 'a mobile layout',
+    outdated && `a current date (copyright shows ${facts.copyrightYear || 'an old year'})`
+  ].filter(Boolean);
+  if (!missing.length && answers) {
+    return result(3, `Your website is complete and current, and answers ${facts.answeredCount} of ${facts.coverage.length} common buyer questions.`, `Buyer questions answered: ${facts.answeredCount} of ${facts.coverage.length}.`);
   }
-  if (capabilities && enquiry && (mobile || current) && answers) {
-    return { grade: 3, reason: 'The website is complete and current, and it answers buyers’ main questions.' };
+  if (!missing.length) {
+    return result(2, `Your website covers the essentials and looks current. It answers ${facts.answeredCount} of ${facts.coverage.length} common buyer questions; answering ${BUYER_QUESTIONS_FOR_GRADE_3} would lift it to the top grade.`, `Enquiry routes: ${facts.routes.join(', ')}.`);
   }
-  if (capabilities && enquiry && (current || mobile)) {
-    return { grade: 2, reason: 'Capabilities and an enquiry route are present, and the site looks current enough.' };
-  }
-  return { grade: 1, reason: 'The website is basic or looks outdated, or the enquiry route is weak.' };
+  return result(1, `Your website is missing some essentials: ${missing.join('; ')}.`, `Mobile viewport: ${facts.viewport ? 'yes' : 'no'}.`);
 }
 
 function gradeReputation(text) {
-  const t = text.toLowerCase();
-  if (!t.trim() || /found no testimonials|none found|no testimonials/.test(t)) {
-    return { grade: 0, reason: 'Looked for reviews, testimonials and trade mentions and found none.' };
+  if (!String(text).trim() || /found no testimonials, reviews or trade mentions/i.test(text)) {
+    return result(0, 'We found no testimonials, reviews or press mentions.');
   }
-  const named = /[A-Z][a-z]+ [A-Z][a-z]+|plant manager|maintenance head|saurashtra|godavari/.test(text);
-  const recent = /2025|2026|days ago|january|march|recent/.test(t);
-  const several = (t.match(/testimonial|review|mention|said|“|"/g) || []).length >= 2
-    || /trade mention/.test(t);
-  if (named && recent && several) {
-    return { grade: 3, reason: 'Recent named comments appear across more than one source.' };
+  const lines = String(text).split('\n');
+  const prefix = "On the firm's own website:";
+  const onSite = lines.filter((line) => line.startsWith(prefix)).map((line) => line.slice(prefix.length).trim()).join(' ');
+  const external = lines.filter((line) => !line.startsWith(prefix));
+  const rated = external.filter((line) => /rating|rated/i.test(line));
+  const goodRatings = rated.filter((line) => {
+    const rating = Number((line.match(/(?:rating|rated)\s*(\d(?:\.\d)?)/i) || [])[1]);
+    const reviews = Number((line.match(/from (\d[\d,]*) reviews/i) || [])[1]);
+    return rating >= 4 && (!reviews || reviews >= 5);
+  });
+  const named = s.attributedTestimonials(onSite);
+  const sourceKinds = new Set();
+  if (onSite.trim()) sourceKinds.add('website');
+  for (const line of external) sourceKinds.add(line.split(':')[0].split(' listing')[0]);
+  const recent = s.recentYear(text, 2) || /\b(days?|weeks?|months?) ago\b/i.test(text);
+  const hasExternal = external.length > 0;
+
+  if ((named.length || goodRatings.length) && recent && sourceKinds.size >= 2 && hasExternal) {
+    return result(3, `Recent, named endorsements appear across ${sourceKinds.size} sources, including independent ones.`, named[0] || goodRatings[0]);
   }
-  if (recent && /testimonial|review|mention|finished|good/.test(t)) {
-    return { grade: 2, reason: 'Recent and mostly positive reputation evidence is visible.' };
+  if (recent && (named.length || goodRatings.length)) {
+    return result(2, 'You have recent, positive endorsements, but only from one source.', named[0] || goodRatings[0]);
   }
-  return { grade: 1, reason: 'Reputation evidence is few, old or unnamed.' };
+  return result(1, 'Endorsements are few, dated or anonymous. Comments without a name, role and company carry little weight with buyers.', (onSite || external[0] || '').slice(0, 200));
 }
 
 function gradeVisibility(bundle) {
-  if (bundle.visibility && bundle.visibility.checked) {
-    const count = bundle.visibility.foundCount || 0;
-    if (count <= 0) return { grade: 0, reason: 'The firm appeared in none of the buyer searches.' };
-    if (count <= 3) return { grade: 1, reason: `The firm appeared in ${count} buyer searches.` };
-    if (count <= 6) return { grade: 2, reason: `The firm appeared in ${count} buyer searches.` };
-    return { grade: 3, reason: `The firm appeared in ${count} buyer searches.` };
+  const vis = bundle.visibility;
+  if (!vis || !vis.checked) return null;
+  const count = vis.foundCount || 0;
+  const detail = `on the first page of ${count} of ${vis.total} buyer searches (top three in ${vis.topThree})`;
+  const best = (vis.queries || []).find((row) => row.position);
+  const quote = best ? `${best.query} → position ${best.position}` : '';
+  if (count <= 0) return result(0, `You did not appear in any of the ${vis.total} buyer searches.`);
+  if (count <= 3) return result(1, `You appeared ${detail}.`, quote);
+  if (count <= 6) return result(2, `You appeared ${detail}.`, quote);
+  return result(3, `You appeared ${detail}.`, quote);
+}
+
+function milestoneYears(text) {
+  const now = s.currentYear();
+  const years = new Set();
+  for (const sentence of s.sentences(text)) {
+    if (/©|copyright|valid (to|till|until)|expir/i.test(sentence)) continue;
+    for (const match of sentence.matchAll(/(?<![:\d/-])\b(19[5-9]\d|20[0-4]\d)\b/g)) {
+      const year = Number(match[1]);
+      if (year <= now) years.add(year);
+    }
   }
-  return null;
+  return [...years].sort();
 }
 
 function gradeTrackRecord(text) {
-  const t = text.toLowerCase();
-  if (!t.trim()) return { grade: 0, reason: 'Looked for years, projects and delivery evidence and found none.' };
-  const year = /founded|since|established|in 19\d{2}|in 20\d{2}|20\d{2}/.test(t);
-  const milestones = /milestone|iso|moved|contract|second-generation|workshop|bay|20\d{2}/.test(t)
-    && (t.match(/20\d{2}|19\d{2}/g) || []).length >= 2;
-  const delivery = /shutdowns completed|completion notes|delivery proof|projects completed|start-up records|46 planned/.test(t);
-  if (milestones && delivery) {
-    return { grade: 3, reason: 'Milestones are visible together with delivery proof.' };
+  if (!String(text).trim() || /found none/i.test(text)) {
+    return result(0, 'We found no founding date, milestones or delivery record.');
   }
-  if (year && (milestones || /family|director|about/.test(t))) {
-    return { grade: 2, reason: 'A founding story and later milestones are visible.' };
+  const founded = s.foundingYear(text);
+  const experience = s.firstMatch(text, /\b\d+\+?\s*years\b/i);
+  const years = milestoneYears(text).filter((year) => year !== founded);
+  const milestones = years.length >= 2;
+  const story = /\b(family|generation|founder|founded by|started by|our story|journey|promoters?)\b/i.test(text);
+  const delivery = s.deliveryProof(text);
+  const foundingQuote = s.firstMatch(text, /founded|established|since|estd|incorporated/i) || experience;
+  if ((founded || experience) && milestones && delivery.length) {
+    return result(3, `You show dated milestones (${years.slice(0, 4).join(', ')}) and evidence of delivery.`, delivery[0]);
   }
-  if (year) {
-    return { grade: 1, reason: 'Only a founding year or similar date is visible.' };
+  if ((founded || experience) && (milestones || story)) {
+    return result(2, milestones ? 'You show your founding date and milestones, but no delivery record such as projects completed.' : 'You tell your story and founding date, but show no dated milestones or delivery record.', foundingQuote);
   }
-  return { grade: 0, reason: 'Looked for track record and found none.' };
+  if (founded || experience) {
+    return result(1, 'Only your founding year or years of experience are visible.', foundingQuote);
+  }
+  return result(0, 'We found no founding date, milestones or delivery record.');
 }
 
 function gradeLinkedin(text) {
-  const t = text.toLowerCase();
-  if (!t.trim() || /pasted no text|found nothing/.test(t)) {
-    return { grade: 0, reason: 'Looked at the pasted LinkedIn text and found nothing usable.' };
+  const t = String(text || '');
+  if (!t.trim() || /pasted no text|found nothing/i.test(t)) {
+    return result(0, 'The LinkedIn information provided was empty.');
   }
-  const company = t.length > 80;
-  const leaders = /director|head|founder|ceo|posts/.test(t);
-  const active = /last company post|days ago|each month|monthly|weekly|recent posts/.test(t);
-  const expertise = /sharing|shutdown planning|expertise|before-and-after|notes on/.test(t);
-  if (company && leaders && active && expertise) {
-    return { grade: 3, reason: 'The company page looks active, and leaders share expertise.' };
+  const fields = [/\b(overview|about us)\b/i, /\bindustry\b/i, /\b(company size|employees)\b/i, /\bheadquarters\b/i, /\bfounded\b/i, /\bspecialt(y|ies)\b/i, /\bwebsite\b/i, /\bfollowers\b/i]
+    .filter((p) => p.test(t)).length;
+  const complete = fields >= 3 || (t.length >= 400 && !/about section is short/i.test(t));
+  const noPosts = /\bno (recent )?(company )?posts\b|no posts from/i.test(t);
+  const active = !noPosts && /\b(\d+\s?(d|w|mo)\b|\d+ (days?|weeks?) ago|1 month ago|posted|reposted|monthly|weekly|each month|every week)\b/i.test(t);
+  const leaders = /\b(founder|director|ceo|managing director|md|partner|head of|president)\b/i.test(t);
+  const expertise = !noPosts && /\b(posts?|writes|shares|sharing|article|insights?|notes on|talks? about)\b/i.test(t) && leaders;
+  if (complete && active && leaders && expertise) {
+    return result(3, 'Your company page is complete and active, and your leaders share their expertise.', s.firstMatch(t, /posts?|writes|shares|article/i));
   }
-  if (company && (leaders || active)) {
-    return { grade: 2, reason: 'The pasted LinkedIn text looks complete and reasonably active.' };
+  if (complete && active) {
+    return result(2, 'Your company page is complete and active, but your leaders are not visibly sharing expertise.', s.firstMatch(t, /posted|weekly|monthly|ago|\d+\s?(d|w|mo)\b/i));
   }
-  return { grade: 1, reason: 'The pasted LinkedIn text is incomplete.' };
+  return result(1, `Your LinkedIn presence is incomplete${noPosts || !active ? ', with no recent posts' : ''}.`, t.replace(/\s+/g, ' ').slice(0, 160));
 }
 
-function gradeNameLogo(text, firmName) {
-  const t = text.toLowerCase();
-  const name = String(firmName || '').toLowerCase().replace(/pvt\.? ltd\.?|private limited|limited/g, '').trim();
-  if (!name) return { grade: 1, reason: 'No firm name was available to compare.' };
-  const tokens = name.split(/\s+/).filter((part) => part.length > 2);
-  const hits = tokens.filter((token) => t.includes(token)).length;
-  if (/welcome|coming soon/.test(t) && hits === 0) {
-    return { grade: 0, reason: 'The public pages do not carry the firm name in a consistent way.' };
+function nameMatchScore(candidate, firmName) {
+  const firmTokens = normaliseName(firmName).split(' ').filter((token) => token.length > 2);
+  if (!firmTokens.length) return 0;
+  const words = normaliseName(candidate).split(' ');
+  // Compare word stems so "Engineering" matches "Engineers" and "Transformer" matches "Transformers".
+  const stem = (word) => word.slice(0, Math.max(4, Math.min(6, word.length - 1)));
+  return firmTokens.filter((token) => words.some((word) => word === token || stem(word) === stem(token))).length / firmTokens.length;
+}
+
+function gradeNameLogo(bundle, firmName) {
+  const list = bundle.nameSignals || [];
+  if (!normaliseName(firmName)) return result(1, 'No firm name was available to compare.');
+  if (!list.length) return result(0, 'Your firm name does not appear clearly on the pages we checked.');
+  const scored = list.map((row) => ({ ...row, score: nameMatchScore(row.name, firmName) }));
+  const exact = scored.filter((row) => row.score === 1);
+  const minor = scored.filter((row) => row.score >= 0.5 && row.score < 1);
+  const conflict = scored.filter((row) => row.score < 0.5);
+  const logo = Boolean(bundle.pages && bundle.pages.home && bundle.pages.home.logo);
+  const where = `${list.length} place${list.length === 1 ? '' : 's'} checked`;
+  if (!exact.length && !minor.length) {
+    return result(0, `The name buyers see differs from your registered name (${where}).`, conflict[0] && `${conflict[0].source}: ${conflict[0].name}`);
   }
-  if (hits === tokens.length && tokens.length) {
-    return { grade: 3, reason: 'The firm name is used consistently on the pages checked.' };
+  if (!conflict.length && !minor.length && list.length >= 2 && logo) {
+    return result(3, `Your name and logo are consistent everywhere we checked (${where}).`, `${exact[0].source}: ${exact[0].name}`);
   }
-  if (hits >= Math.ceil(tokens.length / 2)) {
-    return { grade: 2, reason: 'The firm name is mostly consistent, with minor differences.' };
+  if (!conflict.length && minor.length <= 1) {
+    const why = [minor.length && `a small difference in ${minor[0].source}`, !logo && 'no logo image detected', list.length < 2 && 'only one place could be checked'].filter(Boolean).join('; ');
+    return result(2, `Your name is largely consistent (${where})${why ? `: ${why}` : ''}.`, `${(minor[0] || exact[0]).source}: ${(minor[0] || exact[0]).name}`);
   }
-  if (hits > 0) {
-    return { grade: 1, reason: 'The firm name appears with several differences.' };
-  }
-  return { grade: 0, reason: 'The firm name on the public pages conflicts with the name entered.' };
+  return result(1, `Your name appears in several different forms across ${where}.`, conflict.concat(minor).map((row) => `${row.source}: ${row.name}`).join('; '));
 }
 
 function rulesGradeItem(itemId, bundle, firmName) {
   const evidence = evidenceFor(bundle, itemId);
   if (itemId === 'visibility') {
-    if (!evidence || !evidence.reachable) {
-      return { status: 'unchecked', grade: null, reason: evidence ? evidence.extract : 'Visibility was not checked.' };
-    }
-    const graded = gradeVisibility(bundle);
-    if (!graded) {
-      return { status: 'unchecked', grade: null, reason: 'Visibility was not checked.' };
-    }
+    const graded = evidence && evidence.reachable ? gradeVisibility(bundle) : null;
+    if (!graded) return { status: 'unchecked', grade: null, reason: evidence ? evidence.extract : 'Visibility was not checked.' };
     return { status: 'provisional', ...graded };
   }
-  if (itemId === 'linkedin') {
-    if (!evidence || evidence.reachable === false) {
-      return { status: 'unchecked', grade: null, reason: evidence ? evidence.extract : 'LinkedIn was not checked.' };
-    }
+  if (!evidence) {
+    return { status: 'unchecked', grade: null, reason: 'This item was not checked.' };
   }
-  if (evidence && evidence.reachable === false) {
-    return { status: 'blocked', grade: null, reason: evidence.notes || 'The source was blocked or unreachable, so this item is left out of the score.' };
+  if (evidence.reachable === false) {
+    const status = itemId === 'linkedin' ? 'unchecked' : 'blocked';
+    return { status, grade: null, reason: evidence.extract || 'The source was blocked or unreachable, so this item is left out of the score.' };
   }
 
-  const text = textOf(bundle, itemId);
+  const text = evidence.extract || '';
   let graded;
-  if (itemId === 'proof') graded = gradeProof(text);
+  if (itemId === 'proof') graded = gradeProof(text, firmName);
   else if (itemId === 'proposition') graded = gradeProposition(text);
-  else if (itemId === 'website') graded = gradeWebsite(text, bundle);
+  else if (itemId === 'website') graded = gradeWebsite(bundle);
   else if (itemId === 'reputation') graded = gradeReputation(text);
   else if (itemId === 'track_record') graded = gradeTrackRecord(text);
   else if (itemId === 'linkedin') graded = gradeLinkedin(text);
-  else if (itemId === 'name_logo') graded = gradeNameLogo(`${text} ${bundle.combinedText || ''}`, firmName);
-  else graded = { grade: 0, reason: 'No rule for this item.' };
+  else if (itemId === 'name_logo') graded = gradeNameLogo(bundle, firmName);
+  else graded = result(0, 'No rule for this item.');
 
-  return { status: 'provisional', grade: graded.grade, reason: graded.reason };
+  return { status: 'provisional', ...graded };
 }
 
 function rulesGradeBundle(bundle, firmName) {
@@ -214,68 +255,86 @@ function rulesGradeBundle(bundle, firmName) {
   return grades;
 }
 
-async function callAiPass(bundle, firmName, passNumber) {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) return null;
-  const base = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
-  const model = process.env.OPENAI_MODEL || 'gpt-4o-mini';
-  const evidence = (bundle.evidence || []).map((row) => ({
-    item: row.item,
-    source: row.sourceLink,
-    extract: row.extract,
-    reachable: row.reachable
-  }));
-  const descriptions = ITEMS.map((item) => ({
-    id: item.id,
-    name: item.name,
-    grades: item.grades
-  }));
+// ---------- AI grading: two independent passes, each must quote its evidence ----------
 
-  const body = {
-    model,
-    temperature: passNumber === 1 ? 0 : 0.2,
-    response_format: { type: 'json_object' },
-    messages: [
-      {
-        role: 'system',
-        content: 'You grade public brand evidence for an Indian B2B firm. Use only the supplied extracts. Do not invent sources. Grade each item from 0 to 3 against the descriptions. Distinct proposition grade 3 must be absolute: clear customer, clear offer, and a distinctive claim. Do not compare with rivals. If a source was unreachable, return status blocked and grade null. If visibility or LinkedIn was not checked, return status unchecked and grade null. If you looked and found nothing, grade 0. Return JSON: {"items":[{"id":"proof","grade":0,"status":"graded","reason":"..."}]}'
-      },
-      {
-        role: 'user',
-        content: JSON.stringify({ passNumber, firmName, descriptions, evidence })
-      }
-    ]
-  };
+const AI_SYSTEM = [
+  'You grade public brand evidence for an Indian B2B firm against fixed grade descriptions.',
+  'Use only the supplied evidence extracts. Do not use outside knowledge and do not invent sources.',
+  'Grade each item from 0 to 3. If you looked and found nothing, grade 0.',
+  'For every grade above 0, "quote" must be an exact, verbatim span of 8 to 200 characters copied from that item\'s extract that best supports the grade. Grades whose quote is not in the extract are rejected.',
+  'Distinct proposition grade 3 is absolute: a clear customer, a clear offer, and a specific claim a buyer can repeat. Do not compare with rivals.',
+  'Generic words such as quality, service, trust, leading or customer satisfaction are not a proposition and are not proof.',
+  'Testimonials on the firm\'s own website without a named person and role count as unnamed.',
+  'The firm\'s own legal name (for example "Pvt Ltd") is not a named client.',
+  'Return JSON: {"items":[{"id":"proof","grade":2,"reason":"...","quote":"..."}]}. Include only the item ids you are given.'
+].join(' ');
 
-  const response = await fetch(`${base}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(body)
-  });
-  if (!response.ok) {
-    throw new Error(`AI grader returned ${response.status}`);
-  }
-  const data = await response.json();
-  const content = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
-  return JSON.parse(content);
+function normaliseForQuote(text) {
+  return String(text || '').toLowerCase().replace(/[“”"]/g, '"').replace(/[‘’']/g, "'").replace(/\s+/g, ' ').trim();
 }
 
-function normaliseAiItems(payload) {
+function quoteIsValid(quote, extract) {
+  const q = normaliseForQuote(quote);
+  return q.length >= 8 && normaliseForQuote(extract).includes(q);
+}
+
+async function callAiPass(bundle, firmName, model, temperature, gradeableIds) {
+  const evidence = (bundle.evidence || [])
+    .filter((row) => gradeableIds.includes(row.item))
+    .map((row) => ({ item: row.item, source: row.sourceLink, extract: row.extract }));
+  const descriptions = ITEMS.filter((item) => gradeableIds.includes(item.id)).map((item) => ({ id: item.id, name: item.name, grades: item.grades }));
+  return chatJson({ model, temperature, system: AI_SYSTEM, user: { firmName, descriptions, evidence } });
+}
+
+function normaliseAiItems(payload, bundle) {
   const grades = {};
-  for (const item of ITEMS) {
-    grades[item.id] = { status: 'unchecked', grade: null, reason: 'AI pass did not return this item.' };
-  }
   for (const row of (payload && payload.items) || []) {
     if (!ITEM_BY_ID[row.id]) continue;
-    const status = row.status || 'graded';
-    const grade = status === 'blocked' || status === 'unchecked' ? null : Number(row.grade);
-    grades[row.id] = {
-      status: status === 'graded' ? 'agreed' : status,
-      grade: Number.isInteger(grade) ? grade : null,
-      reason: row.reason || ''
+    const grade = Number(row.grade);
+    if (!Number.isInteger(grade) || grade < 0 || grade > 3) continue;
+    const evidence = evidenceFor(bundle, row.id);
+    const valid = grade === 0 || quoteIsValid(row.quote, evidence && evidence.extract);
+    grades[row.id] = { grade: valid ? grade : null, valid, reason: row.reason || '', quote: valid ? String(row.quote || '') : '' };
+  }
+  return grades;
+}
+
+function combinePasses(rules, a, b) {
+  const grades = {};
+  for (const item of ITEMS) {
+    const rulesRow = rules[item.id];
+    const left = a[item.id] || { grade: null, valid: false, reason: 'Pass 1 did not return this item.' };
+    const right = b[item.id] || { grade: null, valid: false, reason: 'Pass 2 did not return this item.' };
+    const base = { aiGrade1: left.grade, aiGrade2: right.grade, rulesGrade: rulesRow.grade };
+    if (rulesRow.status === 'unchecked' || rulesRow.status === 'blocked') {
+      grades[item.id] = { ...rulesRow, ...base, needsReview: false };
+      continue;
+    }
+    const bothValid = left.valid && right.valid && left.grade !== null && right.grade !== null;
+    if (bothValid && left.grade === right.grade) {
+      const farFromRules = rulesRow.grade !== null && Math.abs(left.grade - rulesRow.grade) >= 2;
+      grades[item.id] = {
+        ...base,
+        status: farFromRules ? 'disputed' : 'agreed',
+        grade: left.grade,
+        reason: farFromRules
+          ? `Both AI passes gave ${left.grade}, but the rule check gave ${rulesRow.grade}. A person will confirm. ${left.reason}`
+          : (left.reason || right.reason),
+        quote: left.quote || right.quote,
+        needsReview: farFromRules
+      };
+      continue;
+    }
+    const why = !left.valid || !right.valid
+      ? 'An AI pass gave a grade without a quote that appears in the evidence.'
+      : `The two AI passes disagreed (${left.grade} vs ${right.grade}).`;
+    grades[item.id] = {
+      ...base,
+      status: 'disputed',
+      grade: rulesRow.grade,
+      reason: `${why} The rule-based grade is shown until a person decides. Pass 1: ${left.reason} Pass 2: ${right.reason}`,
+      quote: rulesRow.quote || '',
+      needsReview: true
     };
   }
   return grades;
@@ -283,62 +342,31 @@ function normaliseAiItems(payload) {
 
 async function gradeBundle(bundle, firmName) {
   const rules = rulesGradeBundle(bundle, firmName);
-  if (!process.env.OPENAI_API_KEY) {
+  if (!aiEnabled()) {
     return {
       method: 'rules',
-      label: 'Provisional grades from collected evidence. No AI key is set.',
+      label: 'Grades are based on an automated review of public information and may be refined by a specialist.',
       grades: rules
     };
   }
-
+  const gradeableIds = ITEMS.map((item) => item.id).filter((id) => !['unchecked', 'blocked'].includes(rules[id].status));
+  if (!gradeableIds.length) {
+    return { method: 'rules', label: 'There was not enough public information to grade.', grades: rules };
+  }
   try {
     const [pass1, pass2] = await Promise.all([
-      callAiPass(bundle, firmName, 1),
-      callAiPass(bundle, firmName, 2)
+      callAiPass(bundle, firmName, primaryModel(), 0, gradeableIds),
+      callAiPass(bundle, firmName, secondModel(), secondModel() === primaryModel() ? 0.4 : 0, gradeableIds)
     ]);
-    const a = normaliseAiItems(pass1);
-    const b = normaliseAiItems(pass2);
-    const grades = {};
-    for (const item of ITEMS) {
-      const left = a[item.id];
-      const right = b[item.id];
-      const rulesRow = rules[item.id];
-      if (rulesRow.status === 'unchecked' || rulesRow.status === 'blocked') {
-        grades[item.id] = { ...rulesRow, aiGrade1: left.grade, aiGrade2: right.grade };
-        continue;
-      }
-      const same = left.grade === right.grade && left.status === right.status;
-      if (same && left.grade !== null) {
-        grades[item.id] = {
-          status: 'agreed',
-          grade: left.grade,
-          reason: left.reason || right.reason,
-          aiGrade1: left.grade,
-          aiGrade2: right.grade,
-          rulesGrade: rulesRow.grade,
-          needsReview: false
-        };
-      } else {
-        grades[item.id] = {
-          status: 'disputed',
-          grade: rulesRow.grade,
-          reason: `The two AI passes disagreed (${left.grade} vs ${right.grade}). A provisional rules grade is shown until a person decides. Pass 1: ${left.reason} Pass 2: ${right.reason}`,
-          aiGrade1: left.grade,
-          aiGrade2: right.grade,
-          rulesGrade: rulesRow.grade,
-          needsReview: true
-        };
-      }
-    }
     return {
       method: 'ai',
-      label: 'Two AI grading passes. Disagreements are marked for human review.',
-      grades
+      label: 'Grades come from two independent automated reviews, each tied to quoted evidence. Any disagreement is settled by a specialist before release.',
+      grades: combinePasses(rules, normaliseAiItems(pass1, bundle), normaliseAiItems(pass2, bundle))
     };
   } catch (error) {
     return {
       method: 'rules',
-      label: `AI grading failed (${error.message}). Provisional grades from collected evidence are shown.`,
+      label: 'Grades are based on an automated review of public information and may be refined by a specialist.',
       grades: rules
     };
   }
@@ -347,5 +375,8 @@ async function gradeBundle(bundle, firmName) {
 module.exports = {
   rulesGradeBundle,
   rulesGradeItem,
-  gradeBundle
+  gradeBundle,
+  combinePasses,
+  normaliseAiItems,
+  quoteIsValid
 };

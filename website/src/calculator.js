@@ -5,6 +5,7 @@ const {
   ITEM_BY_ID,
   PUBLIC_POINTS,
   MIN_POINTS_ASSESSED,
+  MIN_COMMON_POINTS_FOR_RANK,
   INVESTMENT_ORDER
 } = require('./model');
 
@@ -58,7 +59,8 @@ function calculateSubject(gradesByItem) {
       pointsEarned: earned,
       pointsAssessed: assessed ? item.weight : 0,
       stillToGain: assessed ? stillToGain(item.weight, earned) : null,
-      reason: entry.reason || ''
+      reason: entry.reason || '',
+      quote: entry.quote || ''
     };
   });
 
@@ -106,15 +108,38 @@ function pickStrengthAndGap(rows) {
   return { strength, gap };
 }
 
-function firstMove(rows) {
+/**
+ * Hybrid first move.
+ * Default: the first item with points to gain in the investment order (foundations, then clarity, then growth).
+ * Exception: when a rival is clearly ahead (firm 0–1, rival 2–3) on an item with more points still to gain,
+ * start there instead, because a buyer comparing the firms will see that gap first.
+ * Visibility is never chosen ahead of a weak proposition (grade 0–1): promotion magnifies confusion.
+ */
+function firstMove(rows, flags = []) {
   const byId = Object.fromEntries(rows.map((row) => [row.id, row]));
+  let byOrder = null;
   for (const id of INVESTMENT_ORDER) {
     const row = byId[id];
     if (row && row.grade !== null && row.stillToGain > 0) {
-      return row;
+      byOrder = row;
+      break;
     }
   }
-  return null;
+  if (!byOrder) return null;
+
+  const propositionWeak = byId.proposition && byId.proposition.grade !== null && byId.proposition.grade <= 1;
+  const flaggedIds = [...new Set(flags.map((flag) => flag.itemId))]
+    .filter((id) => !(id === 'visibility' && propositionWeak));
+  const rivalAhead = flaggedIds
+    .map((id) => byId[id])
+    .filter((row) => row && row.grade !== null && row.stillToGain > 0)
+    .sort((a, b) => (b.stillToGain - a.stillToGain) || (INVESTMENT_ORDER.indexOf(a.id) - INVESTMENT_ORDER.indexOf(b.id)))[0];
+
+  if (rivalAhead && rivalAhead.id !== byOrder.id && rivalAhead.stillToGain > byOrder.stillToGain) {
+    const rivals = flags.filter((flag) => flag.itemId === rivalAhead.id).map((flag) => flag.rivalName);
+    return { ...rivalAhead, moveReason: 'rival_ahead', rivalsAhead: rivals };
+  }
+  return { ...byOrder, moveReason: 'investment_order', rivalsAhead: [] };
 }
 
 function flagItems(firmRows, rivalSubjects) {
@@ -137,23 +162,61 @@ function flagItems(firmRows, rivalSubjects) {
   return flags;
 }
 
+/**
+ * Ranks the firm against rivals on the items assessed for every firm, so that an item
+ * checked for one firm but not another (for example LinkedIn) cannot tilt the rank.
+ */
 function rankAgainstRivals(firmScore, rivalScores) {
-  const scored = [
-    { name: 'firm', score: firmScore.publicScore, showScore: firmScore.showScore },
-    ...rivalScores.map((rival) => ({
-      name: rival.name,
-      score: rival.publicScore,
-      showScore: rival.showScore
-    }))
-  ].filter((entry) => entry.showScore && entry.score !== null);
+  const subjects = [
+    { name: 'firm', rows: firmScore.rows, showScore: firmScore.showScore },
+    ...rivalScores.map((rival) => ({ name: rival.name, rows: rival.rows, showScore: rival.showScore }))
+  ].filter((subject) => subject.showScore);
 
-  if (!firmScore.showScore || firmScore.publicScore === null) {
-    return { rank: null, of: scored.length, table: scored };
+  const commonIds = ITEMS.map((item) => item.id).filter((id) => subjects.every((subject) => {
+    const row = subject.rows.find((entry) => entry.id === id);
+    return row && row.grade !== null;
+  }));
+  const commonPoints = commonIds.reduce((sum, id) => sum + ITEM_BY_ID[id].weight, 0);
+  const basis = {
+    items: commonIds.map((id) => ITEM_BY_ID[id].name),
+    points: commonPoints,
+    label: `Compared on ${commonIds.length} areas assessed for every firm (${commonPoints} of ${PUBLIC_POINTS} points)`
+  };
+
+  const table = subjects.map((subject) => {
+    const earned = round1(commonIds.reduce((sum, id) => sum + (subject.rows.find((row) => row.id === id).pointsEarned || 0), 0));
+    return {
+      name: subject.name,
+      comparableScore: commonPoints ? Math.round((earned / commonPoints) * 100) : null,
+      comparableEarned: earned
+    };
+  });
+
+  if (!firmScore.showScore || firmScore.publicScore === null || commonPoints < MIN_COMMON_POINTS_FOR_RANK || subjects.length < 2) {
+    return { rank: null, of: table.length, table, basis };
   }
 
-  const ordered = [...scored].sort((a, b) => b.score - a.score);
-  const rank = ordered.findIndex((entry) => entry.name === 'firm') + 1;
-  return { rank, of: ordered.length, table: ordered };
+  const ordered = [...table].sort((a, b) => b.comparableScore - a.comparableScore);
+  const firmComparable = ordered.find((entry) => entry.name === 'firm').comparableScore;
+  const rank = ordered.filter((entry) => entry.comparableScore > firmComparable).length + 1;
+  return { rank, of: ordered.length, table: ordered, basis };
+}
+
+/** Item-by-item grid of grades for the firm and each rival. */
+function rivalGrid(firmRows, rivalSubjects) {
+  return ITEMS.map((item) => {
+    const firmRow = firmRows.find((row) => row.id === item.id);
+    return {
+      id: item.id,
+      name: item.name,
+      weight: item.weight,
+      firm: firmRow ? firmRow.grade : null,
+      rivals: rivalSubjects.map((rival) => {
+        const row = rival.rows.find((entry) => entry.id === item.id);
+        return { name: rival.name, grade: row ? row.grade : null };
+      })
+    };
+  });
 }
 
 function calculateAssessment({ firmGrades, rivals }) {
@@ -165,8 +228,8 @@ function calculateAssessment({ firmGrades, rivals }) {
   }));
 
   const { strength, gap } = pickStrengthAndGap(firm.rows);
-  const move = firstMove(firm.rows);
   const flags = flagItems(firm.rows, rivalResults);
+  const move = firstMove(firm.rows, flags);
   const ranking = rankAgainstRivals(firm, rivalResults);
 
   return {
@@ -176,7 +239,8 @@ function calculateAssessment({ firmGrades, rivals }) {
     gap,
     firstMove: move,
     flags,
-    ranking
+    ranking,
+    grid: rivalGrid(firm.rows, rivalResults)
   };
 }
 
@@ -201,6 +265,7 @@ module.exports = {
   firstMove,
   flagItems,
   rankAgainstRivals,
+  rivalGrid,
   gradesFromList,
   ITEM_BY_ID
 };

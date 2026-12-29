@@ -4,3 +4,5 @@ website/data/*.db
 website/data/*.db-journal
 website/data/pdfs/*.pdf
 website/data/browser-check/
+SESSION_STATE.md
+batch-results.json

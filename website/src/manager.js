@@ -1,12 +1,21 @@
 'use strict';
 
 const crypto = require('crypto');
+const path = require('path');
+const { PDF_DIR } = require('./db');
 const { MODEL_VERSION } = require('./model');
-const { collectSubject } = require('./collector');
+const {
+  collectSubject,
+  collectVisibilityForAssessment,
+  applyVisibility,
+  suggestRivalsLive
+} = require('./collector');
 const { gradeBundle } = require('./grader');
 const { calculateAssessment, gradesFromList } = require('./calculator');
 const { buildFreeScoreView, buildPaidReport } = require('./report');
+const { buyerView, aiRecommendationCheck, claimOverlap, buyerQuestions, propositionDrafts } = require('./insights');
 const { writeReportPdf } = require('./pdf');
+const { freeCharts, reportCharts } = require('./charts');
 const { suggestRivals, getDemoFirm, SAMPLE_LINKEDIN } = require('./demo');
 
 function id() {
@@ -28,6 +37,10 @@ function createManager(db) {
     return db.prepare('SELECT * FROM firms WHERE id = ?').get(firmId);
   }
 
+  function getRivals(assessmentId) {
+    return db.prepare('SELECT * FROM rivals WHERE assessment_id = ? ORDER BY sort_order').all(assessmentId);
+  }
+
   function setProgress(assessmentId, status, progress, message, error) {
     db.prepare(`
       UPDATE assessments
@@ -36,15 +49,31 @@ function createManager(db) {
     `).run(status, progress, message || '', error || null, assessmentId);
   }
 
+  function pendingReviewCount(assessmentId) {
+    return db.prepare('SELECT COUNT(*) AS n FROM grades WHERE assessment_id = ? AND needs_review = 1').get(assessmentId).n;
+  }
+
   function publicState(assessmentId) {
     const assessment = getAssessment(assessmentId);
     if (!assessment) return null;
     const firm = getFirm(assessment.firm_id);
-    const rivals = db.prepare('SELECT * FROM rivals WHERE assessment_id = ? ORDER BY sort_order').all(assessmentId);
+    const rivals = getRivals(assessmentId);
     const score = db.prepare('SELECT * FROM scores WHERE assessment_id = ?').get(assessmentId);
     const grades = db.prepare('SELECT * FROM grades WHERE assessment_id = ?').all(assessmentId);
     const evidence = db.prepare('SELECT * FROM evidence WHERE assessment_id = ?').all(assessmentId);
     const payload = score ? JSON.parse(score.payload) : null;
+    const unlocked = Boolean(assessment.unlocked);
+    let charts = null;
+    if (payload) {
+      charts = unlocked && payload.report
+        ? reportCharts(payload.report, payload.paidInsights)
+        : freeCharts(payload.free, firm.name);
+    }
+    if (payload && !unlocked) {
+      // Paid-report material stays on the server until the report is unlocked.
+      delete payload.paidInsights;
+      delete payload.report;
+    }
     return {
       assessment: {
         id: assessment.id,
@@ -52,23 +81,25 @@ function createManager(db) {
         progress: assessment.progress,
         progressMessage: assessment.progress_message,
         error: assessment.error,
-        unlocked: Boolean(assessment.unlocked),
+        unlocked,
         isDemo: Boolean(assessment.is_demo),
         demoKey: assessment.demo_key,
         linkedinSkipped: Boolean(assessment.linkedin_skipped),
         modelVersion: assessment.model_version,
-        scoreType: assessment.score_type
+        scoreType: assessment.score_type,
+        pendingReview: pendingReviewCount(assessmentId)
       },
       firm,
       rivals,
-      grades,
-      evidence: assessment.unlocked ? evidence : evidence.map((row) => ({
+      grades: unlocked ? grades : grades.map((row) => ({ subject: row.subject, item: row.item, final_grade: row.final_grade, status: row.status, needs_review: row.needs_review })),
+      evidence: unlocked ? evidence : evidence.map((row) => ({
         item: row.item,
         subject: row.subject,
         reachable: row.reachable,
         collected_at: row.collected_at
       })),
       score: payload,
+      charts,
       sampleLinkedin: assessment.is_demo ? SAMPLE_LINKEDIN : null
     };
   }
@@ -97,7 +128,7 @@ function createManager(db) {
     return publicState(assessmentId);
   }
 
-  function confirm(assessmentId, body) {
+  async function confirm(assessmentId, body) {
     const assessment = getAssessment(assessmentId);
     if (!assessment) return null;
     const firm = getFirm(assessment.firm_id);
@@ -115,9 +146,13 @@ function createManager(db) {
     `).run(body.linkedinCompanyText || '', body.linkedinLeadershipText || '', skipped ? 1 : 0, assessmentId);
 
     db.prepare('DELETE FROM rivals WHERE assessment_id = ?').run(assessmentId);
-    const suggested = assessment.is_demo
-      ? (getDemoFirm(assessment.demo_key) || {}).rivals || suggestRivals(body.sector, businessType)
-      : suggestRivals(body.sector, businessType);
+    let suggested;
+    if (assessment.is_demo) {
+      suggested = (getDemoFirm(assessment.demo_key) || {}).rivals || suggestRivals(body.sector, businessType);
+    } else {
+      // Live firms: suggest rivals from a buyer search when a search key is set; otherwise the founder names them.
+      suggested = await suggestRivalsLive({ sector: body.sector, businessType, website: firm.website });
+    }
     suggested.forEach((rival, index) => {
       db.prepare(`
         INSERT INTO rivals (id, assessment_id, name, website, source, sort_order)
@@ -147,27 +182,16 @@ function createManager(db) {
       db.prepare(`
         INSERT INTO evidence (id, assessment_id, subject, item, source_link, extract, collected_at, reachable, notes)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        id(),
-        assessmentId,
-        subject,
-        row.item,
-        row.sourceLink,
-        row.extract,
-        row.collectedAt,
-        row.reachable ? 1 : 0,
-        row.notes
-      );
+      `).run(id(), assessmentId, subject, row.item, row.sourceLink, row.extract, row.collectedAt, row.reachable ? 1 : 0, row.notes);
     }
   }
 
   function saveGrades(assessmentId, subject, gradeResult) {
     db.prepare('DELETE FROM grades WHERE assessment_id = ? AND subject = ?').run(assessmentId, subject);
     for (const [item, row] of Object.entries(gradeResult.grades)) {
-      const needsReview = row.needsReview || row.status === 'provisional' || row.status === 'disputed' ? 1 : 0;
       db.prepare(`
-        INSERT INTO grades (id, assessment_id, subject, item, ai_grade_1, ai_grade_2, rules_grade, final_grade, reason, reviewer, status, needs_review)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO grades (id, assessment_id, subject, item, ai_grade_1, ai_grade_2, rules_grade, final_grade, reason, reviewer, status, needs_review, quote)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id(),
         assessmentId,
@@ -180,7 +204,8 @@ function createManager(db) {
         row.reason || '',
         null,
         row.status,
-        needsReview
+        row.needsReview ? 1 : 0,
+        row.quote || ''
       );
     }
   }
@@ -190,10 +215,9 @@ function createManager(db) {
     return gradesFromList(rows.map((row) => ({
       item: row.item,
       grade: row.final_grade,
-      status: row.status === 'agreed' || row.status === 'provisional' || row.status === 'disputed' || row.status === 'reviewed'
-        ? 'graded'
-        : row.status,
-      reason: row.reason
+      status: ['agreed', 'provisional', 'disputed', 'reviewed'].includes(row.status) ? 'graded' : row.status,
+      reason: row.reason,
+      quote: row.quote || ''
     })));
   }
 
@@ -209,82 +233,115 @@ function createManager(db) {
     throw lastError;
   }
 
+  function calcFromDb(assessmentId) {
+    return calculateAssessment({
+      firmGrades: gradesForCalc(assessmentId, 'firm'),
+      rivals: getRivals(assessmentId).map((rival) => ({
+        id: rival.id,
+        name: rival.name,
+        grades: gradesForCalc(assessmentId, `rival:${rival.id}`)
+      }))
+    });
+  }
+
+  function writeScore(assessmentId, calc, payload) {
+    db.prepare('DELETE FROM scores WHERE assessment_id = ?').run(assessmentId);
+    db.prepare(`
+      INSERT INTO scores (assessment_id, points_earned, points_assessed, coverage_label, public_score, show_score, rank, rival_count, strength_item, gap_item, first_move_item, payload)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      assessmentId,
+      calc.firm.pointsEarned,
+      calc.firm.pointsAssessed,
+      calc.firm.coverageLabel,
+      calc.firm.publicScore,
+      calc.firm.showScore ? 1 : 0,
+      calc.ranking.rank,
+      calc.rivals.length,
+      calc.strength ? calc.strength.id : null,
+      calc.gap ? calc.gap.id : null,
+      calc.firstMove ? calc.firstMove.id : null,
+      JSON.stringify(payload)
+    );
+  }
+
   async function runScoring(assessmentId) {
     const assessment = getAssessment(assessmentId);
     const firm = getFirm(assessment.firm_id);
-    const rivals = db.prepare('SELECT * FROM rivals WHERE assessment_id = ? ORDER BY sort_order').all(assessmentId);
+    const rivals = getRivals(assessmentId);
 
     try {
-      setProgress(assessmentId, 'collecting', 45, 'Collecting public evidence from the website. This can take a few minutes.');
-      const firmLinkedin = {
-        skipped: Boolean(assessment.linkedin_skipped),
-        company: assessment.linkedin_company_text,
-        leadership: assessment.linkedin_leadership_text,
-        url: firm.linkedin_url
-      };
+      setProgress(assessmentId, 'collecting', 45, 'Collecting public evidence from the website, directories and reviews. This can take a few minutes.');
       const firmBundle = await collectWithRetry({
         name: firm.name,
         website: firm.website,
-        sector: firm.sector,
-        linkedin: firmLinkedin,
+        linkedin: {
+          skipped: Boolean(assessment.linkedin_skipped),
+          company: assessment.linkedin_company_text,
+          leadership: assessment.linkedin_leadership_text,
+          url: firm.linkedin_url
+        },
         isRival: false
       });
-      saveEvidence(assessmentId, 'firm', firmBundle.evidence);
 
       const rivalBundles = [];
       for (let i = 0; i < rivals.length; i += 1) {
         const rival = rivals[i];
-        setProgress(assessmentId, 'collecting', 50 + i * 8, `Collecting public evidence for rival ${i + 1} of ${rivals.length}: ${rival.name}.`);
+        setProgress(assessmentId, 'collecting', 50 + i * 7, `Collecting public evidence for rival ${i + 1} of ${rivals.length}: ${rival.name}.`);
         const bundle = await collectWithRetry({
           name: rival.name,
           website: rival.website,
-          sector: firm.sector,
           linkedin: { skipped: true, company: '', leadership: '', url: '' },
           isRival: true
         });
-        saveEvidence(assessmentId, `rival:${rival.id}`, bundle.evidence);
         rivalBundles.push({ rival, bundle });
       }
 
-      setProgress(assessmentId, 'grading', 78, 'Grading the eight public items.');
-      const firmGrades = await gradeBundle(firmBundle, firm.name);
-      saveGrades(assessmentId, 'firm', firmGrades);
-
-      const rivalGradeSets = [];
+      setProgress(assessmentId, 'collecting', 72, 'Running buyer searches for your firm and the three rivals.');
+      const visibility = await collectVisibilityForAssessment({
+        subjects: [
+          { key: 'firm', name: firm.name, website: firm.website },
+          ...rivals.map((rival) => ({ key: rival.id, name: rival.name, website: rival.website }))
+        ],
+        sector: firm.sector,
+        businessType: firm.business_type,
+        place: firmBundle.place
+      });
+      applyVisibility(firmBundle, visibility, 'firm');
+      saveEvidence(assessmentId, 'firm', firmBundle.evidence);
       for (const entry of rivalBundles) {
-        const graded = await gradeBundle(entry.bundle, entry.rival.name);
-        saveGrades(assessmentId, `rival:${entry.rival.id}`, graded);
-        rivalGradeSets.push({
-          id: entry.rival.id,
-          name: entry.rival.name,
-          grades: gradesForCalc(assessmentId, `rival:${entry.rival.id}`)
-        });
+        applyVisibility(entry.bundle, visibility, entry.rival.id);
+        saveEvidence(assessmentId, `rival:${entry.rival.id}`, entry.bundle.evidence);
       }
 
-      setProgress(assessmentId, 'calculating', 90, 'Calculating the Public Brand Score. The calculator uses no AI.');
-      const calc = calculateAssessment({
-        firmGrades: gradesForCalc(assessmentId, 'firm'),
-        rivals: rivalGradeSets
-      });
-      const free = buildFreeScoreView(calc, firmGrades.label);
-      db.prepare('DELETE FROM scores WHERE assessment_id = ?').run(assessmentId);
-      db.prepare(`
-        INSERT INTO scores (assessment_id, points_earned, points_assessed, coverage_label, public_score, show_score, rank, rival_count, strength_item, gap_item, first_move_item, payload)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        assessmentId,
-        calc.firm.pointsEarned,
-        calc.firm.pointsAssessed,
-        calc.firm.coverageLabel,
-        calc.firm.publicScore,
-        calc.firm.showScore ? 1 : 0,
-        calc.ranking.rank,
-        calc.rivals.length,
-        calc.strength ? calc.strength.id : null,
-        calc.gap ? calc.gap.id : null,
-        calc.firstMove ? calc.firstMove.id : null,
-        JSON.stringify({ calc, free, gradeLabel: firmGrades.label, method: firmGrades.method })
-      );
+      setProgress(assessmentId, 'grading', 78, 'Grading the eight public items for every firm.');
+      const firmGrades = await gradeBundle(firmBundle, firm.name);
+      saveGrades(assessmentId, 'firm', firmGrades);
+      for (const entry of rivalBundles) {
+        saveGrades(assessmentId, `rival:${entry.rival.id}`, await gradeBundle(entry.bundle, entry.rival.name));
+      }
+
+      setProgress(assessmentId, 'calculating', 88, 'Calculating the Public Brand Score and preparing insights. The calculator uses no AI.');
+      const calc = calcFromDb(assessmentId);
+      const subjects = [
+        { name: firm.name, isFirm: true, reachable: firmBundle.reachable, text: firmBundle.combinedText },
+        ...rivalBundles.map((entry) => ({ name: entry.rival.name, isFirm: false, reachable: entry.bundle.reachable, text: entry.bundle.combinedText }))
+      ];
+      const insights = {
+        buyerView: await buyerView(firmBundle, firm.name),
+        aiCheck: await aiRecommendationCheck({ queries: visibility.queries, firmName: firm.name, rivals })
+      };
+      const propositionRow = calc.firm.rows.find((row) => row.id === 'proposition');
+      const paidInsights = {
+        claimOverlap: claimOverlap(subjects),
+        buyerQuestions: buyerQuestions(subjects),
+        propositionDrafts: await propositionDrafts(firmBundle, firm.name, propositionRow ? propositionRow.grade : null),
+        visibility,
+        external: firmBundle.external,
+        subjectNames: Object.fromEntries([['firm', firm.name], ...rivals.map((rival) => [rival.id, rival.name])])
+      };
+      const free = buildFreeScoreView(calc, firmGrades.label, insights, pendingReviewCount(assessmentId));
+      writeScore(assessmentId, calc, { calc, free, insights, paidInsights, gradeLabel: firmGrades.label, method: firmGrades.method });
 
       setProgress(assessmentId, 'scored', 100, 'Public score ready.');
     } catch (error) {
@@ -314,43 +371,58 @@ function createManager(db) {
     return publicState(assessmentId);
   }
 
+  async function buildAndStoreReport(assessmentId) {
+    const state = publicState(assessmentId);
+    const scoreRow = db.prepare('SELECT payload FROM scores WHERE assessment_id = ?').get(assessmentId);
+    if (!scoreRow) return;
+    const payload = JSON.parse(scoreRow.payload);
+    const report = buildPaidReport({
+      firmName: state.firm.name,
+      calc: payload.calc,
+      gradeLabel: payload.gradeLabel,
+      insights: payload.insights,
+      paidInsights: payload.paidInsights,
+      modelVersion: state.assessment.modelVersion
+    });
+    payload.report = report;
+    db.prepare('UPDATE scores SET payload = ? WHERE assessment_id = ?').run(JSON.stringify(payload), assessmentId);
+    db.prepare('DELETE FROM actions WHERE assessment_id = ?').run(assessmentId);
+    for (const step of report.parts.whereToStart.plan) {
+      db.prepare(`
+        INSERT INTO actions (id, assessment_id, gap, first_step, label, plan_place, owner, done_when)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id(), assessmentId, step.item, step.firstStep, step.label, step.place, step.owner, step.doneWhen);
+    }
+    try {
+      await writeReportPdf(assessmentId, report, reportCharts(report, payload.paidInsights));
+    } catch {
+      // HTML report still works if PDF writing fails.
+    }
+  }
+
+  /**
+   * Unlocks the paid report. Disputed grades must be settled by a person first, so the founder never
+   * pays for a report whose grades are still in question.
+   */
   async function unlock(assessmentId, paymentRef) {
     const assessment = getAssessment(assessmentId);
     if (!assessment) return null;
+    const pending = pendingReviewCount(assessmentId);
+    if (pending > 0) {
+      return { blocked: true, pendingReview: pending };
+    }
     db.prepare('UPDATE assessments SET unlocked = 1, payment_ref = ?, status = ?, progress_message = ? WHERE id = ?')
       .run(paymentRef, 'unlocked', 'Full public-evidence report unlocked.', assessmentId);
-
-    const state = publicState(assessmentId);
-    const scoreRow = db.prepare('SELECT payload FROM scores WHERE assessment_id = ?').get(assessmentId);
-    if (scoreRow) {
-      const payload = JSON.parse(scoreRow.payload);
-      const evidenceRows = db.prepare("SELECT * FROM evidence WHERE assessment_id = ? AND subject = 'firm'").all(assessmentId);
-      const evidenceByItem = {};
-      for (const row of evidenceRows) {
-        if (row.extract) evidenceByItem[row.item] = row.extract.slice(0, 400);
-      }
-      const report = buildPaidReport({
-        firmName: state.firm.name,
-        calc: payload.calc,
-        evidenceByItem,
-        gradeLabel: payload.gradeLabel
-      });
-      payload.report = report;
-      db.prepare('UPDATE scores SET payload = ? WHERE assessment_id = ?').run(JSON.stringify(payload), assessmentId);
-      db.prepare('DELETE FROM actions WHERE assessment_id = ?').run(assessmentId);
-      for (const step of report.parts.whereToStart.plan) {
-        db.prepare(`
-          INSERT INTO actions (id, assessment_id, gap, first_step, label, plan_place)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).run(id(), assessmentId, step.item, step.firstStep, step.label, step.place);
-      }
-      try {
-        await writeReportPdf(assessmentId, report);
-      } catch {
-        // HTML report still works if PDF writing fails.
-      }
-    }
+    await buildAndStoreReport(assessmentId);
     return publicState(assessmentId);
+  }
+
+  /** Rebuilds the report and PDF from the stored grades, so downloads always use the current wording and layout. */
+  async function refreshPdf(assessmentId) {
+    const scoreRow = db.prepare('SELECT payload FROM scores WHERE assessment_id = ?').get(assessmentId);
+    if (!scoreRow) return null;
+    await buildAndStoreReport(assessmentId);
+    return path.join(PDF_DIR, `${assessmentId}.pdf`);
   }
 
   function reviewList() {
@@ -362,63 +434,46 @@ function createManager(db) {
       LEFT JOIN scores s ON s.assessment_id = a.id
       ORDER BY a.created_at DESC
     `).all().map((row) => {
-      const disputed = db.prepare(`
-        SELECT COUNT(*) AS n FROM grades
-        WHERE assessment_id = ? AND (needs_review = 1 OR status IN ('provisional', 'disputed'))
+      const counts = db.prepare(`
+        SELECT SUM(CASE WHEN needs_review = 1 THEN 1 ELSE 0 END) AS blocking,
+               SUM(CASE WHEN status = 'provisional' THEN 1 ELSE 0 END) AS provisional
+        FROM grades WHERE assessment_id = ?
       `).get(row.id);
-      return { ...row, reviewCount: disputed.n };
+      return { ...row, reviewCount: counts.blocking || 0, provisionalCount: counts.provisional || 0 };
     });
   }
 
   function reviewDetail(assessmentId) {
-    const state = publicState(assessmentId);
-    if (!state) return null;
-    const evidence = db.prepare('SELECT * FROM evidence WHERE assessment_id = ?').all(assessmentId);
-    return { ...state, evidence };
+    const assessment = getAssessment(assessmentId);
+    if (!assessment) return null;
+    return {
+      ...publicState(assessmentId),
+      grades: db.prepare('SELECT * FROM grades WHERE assessment_id = ? ORDER BY subject, item').all(assessmentId),
+      evidence: db.prepare('SELECT * FROM evidence WHERE assessment_id = ?').all(assessmentId)
+    };
   }
 
-  function applyReview(assessmentId, updates) {
+  async function applyReview(assessmentId, updates) {
     const assessment = getAssessment(assessmentId);
     if (!assessment) return null;
     for (const update of updates || []) {
+      const grade = Number(update.grade);
+      if (!Number.isInteger(grade) || grade < 0 || grade > 3) continue;
       db.prepare(`
         UPDATE grades
         SET final_grade = ?, status = 'reviewed', needs_review = 0, reviewer = ?, reason = ?
         WHERE assessment_id = ? AND subject = ? AND item = ?
-      `).run(update.grade, update.reviewer || 'internal', update.reason || 'Reviewed by a person.', assessmentId, update.subject, update.item);
+      `).run(grade, update.reviewer || 'internal', update.reason || 'Reviewed by a person.', assessmentId, update.subject, update.item);
     }
 
-    const rivals = db.prepare('SELECT * FROM rivals WHERE assessment_id = ? ORDER BY sort_order').all(assessmentId);
-    const calc = calculateAssessment({
-      firmGrades: gradesForCalc(assessmentId, 'firm'),
-      rivals: rivals.map((rival) => ({
-        id: rival.id,
-        name: rival.name,
-        grades: gradesForCalc(assessmentId, `rival:${rival.id}`)
-      }))
-    });
+    const calc = calcFromDb(assessmentId);
     const existing = db.prepare('SELECT payload FROM scores WHERE assessment_id = ?').get(assessmentId);
     const previous = existing ? JSON.parse(existing.payload) : {};
-    const free = buildFreeScoreView(calc, 'Grades after human review.');
-    const payload = { ...previous, calc, free, gradeLabel: 'Grades after human review.' };
-    db.prepare(`
-      UPDATE scores
-      SET points_earned = ?, points_assessed = ?, coverage_label = ?, public_score = ?, show_score = ?,
-          rank = ?, strength_item = ?, gap_item = ?, first_move_item = ?, payload = ?
-      WHERE assessment_id = ?
-    `).run(
-      calc.firm.pointsEarned,
-      calc.firm.pointsAssessed,
-      calc.firm.coverageLabel,
-      calc.firm.publicScore,
-      calc.firm.showScore ? 1 : 0,
-      calc.ranking.rank,
-      calc.strength ? calc.strength.id : null,
-      calc.gap ? calc.gap.id : null,
-      calc.firstMove ? calc.firstMove.id : null,
-      JSON.stringify(payload),
-      assessmentId
-    );
+    const pending = pendingReviewCount(assessmentId);
+    const gradeLabel = pending ? previous.gradeLabel : 'Grades confirmed by a specialist reviewer.';
+    const free = buildFreeScoreView(calc, gradeLabel, previous.insights, pending);
+    writeScore(assessmentId, calc, { ...previous, calc, free, gradeLabel });
+    if (assessment.unlocked) await buildAndStoreReport(assessmentId);
     return reviewDetail(assessmentId);
   }
 
@@ -430,6 +485,7 @@ function createManager(db) {
     publicState,
     saveContact,
     unlock,
+    refreshPdf,
     reviewList,
     reviewDetail,
     applyReview

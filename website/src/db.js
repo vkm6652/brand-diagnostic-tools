@@ -115,6 +115,12 @@ function openDb() {
       FOREIGN KEY (assessment_id) REFERENCES assessments(id)
     );
   `);
+  // Columns added after the first release. SQLite has no ADD COLUMN IF NOT EXISTS.
+  const gradeColumns = db.prepare('PRAGMA table_info(grades)').all().map((column) => column.name);
+  if (!gradeColumns.includes('quote')) db.exec('ALTER TABLE grades ADD COLUMN quote TEXT');
+  const actionColumns = db.prepare('PRAGMA table_info(actions)').all().map((column) => column.name);
+  if (!actionColumns.includes('owner')) db.exec('ALTER TABLE actions ADD COLUMN owner TEXT');
+  if (!actionColumns.includes('done_when')) db.exec('ALTER TABLE actions ADD COLUMN done_when TEXT');
   return db;
 }
 

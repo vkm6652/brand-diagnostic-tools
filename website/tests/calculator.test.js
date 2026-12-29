@@ -175,4 +175,49 @@ describe('calculator', () => {
     assert.deepEqual(flagged, ['linkedin', 'proposition', 'reputation', 'visibility']);
     assert.equal(result.ranking.rank, 2);
   });
+
+  it('starts where a rival is clearly ahead when that gap is bigger than the foundation gap', () => {
+    const firmGrades = graded({
+      proposition: 2, reputation: 2, visibility: 2, linkedin: 2,
+      proof: 0, website: 2, track_record: 2, name_logo: 3
+    });
+    const rivalGrades = graded({
+      proposition: 2, reputation: 2, visibility: 2, linkedin: 2,
+      proof: 3, website: 2, track_record: 2, name_logo: 3
+    });
+    const result = calculateAssessment({ firmGrades, rivals: [{ id: 'r1', name: 'Rival A', grades: rivalGrades }] });
+    assert.equal(result.firstMove.id, 'proof');
+    assert.equal(result.firstMove.moveReason, 'rival_ahead');
+    assert.deepEqual(result.firstMove.rivalsAhead, ['Rival A']);
+  });
+
+  it('never starts with visibility while the proposition is weak, even if a rival is ahead on it', () => {
+    const firmGrades = graded({
+      proposition: 1, reputation: 2, visibility: 0, linkedin: 3,
+      proof: 2, website: 3, track_record: 2, name_logo: 3
+    });
+    const rivalGrades = graded({
+      proposition: 1, reputation: 2, visibility: 3, linkedin: 3,
+      proof: 2, website: 3, track_record: 2, name_logo: 3
+    });
+    const result = calculateAssessment({ firmGrades, rivals: [{ id: 'r1', name: 'Rival A', grades: rivalGrades }] });
+    assert.equal(result.firstMove.id, 'proposition');
+    assert.equal(result.firstMove.moveReason, 'investment_order');
+  });
+
+  it('ranks only on items checked for every firm, so an unchecked rival LinkedIn cannot tilt the rank', () => {
+    const firmGrades = graded({
+      proposition: 2, reputation: 2, visibility: 2, linkedin: 0,
+      proof: 2, website: 2, track_record: 2, name_logo: 2
+    });
+    const rivalGrades = {
+      ...graded({ proposition: 2, reputation: 2, visibility: 2, proof: 2, website: 2, track_record: 2, name_logo: 2 }),
+      linkedin: { status: 'unchecked', grade: null }
+    };
+    const result = calculateAssessment({ firmGrades, rivals: [{ id: 'r1', name: 'Rival A', grades: rivalGrades }] });
+    assert.ok(result.firm.publicScore < result.rivals[0].publicScore);
+    assert.equal(result.ranking.rank, 1);
+    assert.equal(result.ranking.basis.points, 36);
+    assert.equal(result.ranking.basis.items.includes('LinkedIn'), false);
+  });
 });
